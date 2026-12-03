@@ -40,7 +40,7 @@ jobs:
     steps:
       - uses: actions/checkout@v6
         with:
-          ref: b6bd4da97f28c15c90874712322979d2f72cbfdb
+          ref: 321a053f019b0fb48b1b962946ea489115f54207
           persist-credentials: false
       - uses: actions/setup-python@v6
         with:
