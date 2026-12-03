@@ -1,0 +1,86 @@
+name: Native Windows validation for CuraEngine PR 2397
+
+on:
+  push:
+    branches:
+      - validate-pr-2397-ti57odb0
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    name: VS ${{ matrix.vs }} ${{ matrix.configuration }}
+    runs-on: ${{ matrix.image }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - vs: 2022
+            other: 2026
+            image: windows-2022
+            configuration: Release
+            arguments: ""
+          - vs: 2022
+            other: 2026
+            image: windows-2022
+            configuration: Debug
+            arguments: "--vs 2022"
+          - vs: 2026
+            other: 2022
+            image: windows-2025-vs2026
+            configuration: Release
+            arguments: "--vs 2026"
+          - vs: 2026
+            other: 2022
+            image: windows-2025-vs2026
+            configuration: Debug
+            arguments: "--vs 2026"
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: b6bd4da97f28c15c90874712322979d2f72cbfdb
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Install build prerequisites
+        run: python -m pip install conan==2.24.0 cmake==4.2.3 ninja==1.12.1
+      - name: Locate Visual Studio
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $installation = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (!$installation) { throw "VC++ tools were not found" }
+          "VS_INSTALLATION=$installation" >> $env:GITHUB_ENV
+          git rev-parse HEAD
+      - name: Compile, run CTest, and smoke test CuraEngine
+        shell: cmd
+        env:
+          SELECTED_VS: ${{ matrix.vs }}
+          BUILD_TYPE: ${{ matrix.configuration }}
+          OTHER_VS: ${{ matrix.other }}
+        run: |
+          call "%VS_INSTALLATION%\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
+          where cl || exit /b 1
+          conan --version || exit /b 1
+          cmake --version || exit /b 1
+          ninja --version || exit /b 1
+          python -m unittest discover -s scripts -p "test_*.py" || exit /b 1
+          set "CONAN_HOME=%RUNNER_TEMP%\existing-conan"
+          mkdir "%CONAN_HOME%\profiles" || exit /b 1
+          echo original-profile>"%CONAN_HOME%\profiles\default"
+          echo {"version":4} > CMakeUserPresets.json
+          copy CMakeUserPresets.json "%RUNNER_TEMP%\original-presets.json" || exit /b 1
+          python scripts\build_windows.py --vs %OTHER_VS% > "%RUNNER_TEMP%\mismatch.txt" 2>&1
+          if not "%errorlevel%"=="1" exit /b 1
+          type "%RUNNER_TEMP%\mismatch.txt"
+          findstr /c:"does not match" "%RUNNER_TEMP%\mismatch.txt" || exit /b 1
+          python scripts\build_windows.py ${{ matrix.arguments }} --build-type %BUILD_TYPE% --with-tests || exit /b 1
+          fc /b CMakeUserPresets.json "%RUNNER_TEMP%\original-presets.json" || exit /b 1
+          python -c "from pathlib import Path; import os; d = Path(os.environ['CONAN_HOME']); assert [str(p.relative_to(d)).replace(chr(92), '/') for p in d.rglob('*') if p.is_file()] == ['profiles/default']; assert (d/'profiles'/'default').read_text().strip() == 'original-profile'" || exit /b 1
+          set "RESULT=build\windows-vs%SELECTED_VS%\build\%BUILD_TYPE%"
+          call "%RESULT%\generators\conanrun.bat" || exit /b 1
+          ctest --test-dir "%RESULT%" --output-on-failure --no-tests=error || exit /b 1
+          "%RESULT%\CuraEngine.exe" help || exit /b 1
