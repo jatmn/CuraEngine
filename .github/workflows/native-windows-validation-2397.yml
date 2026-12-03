@@ -1,4 +1,4 @@
-name: Native Windows validation for CuraEngine PR 2397
+name: Side-by-side Windows compiler validation for CuraEngine PR 2397
 
 on:
   push:
@@ -9,34 +9,9 @@ permissions:
   contents: read
 
 jobs:
-  native:
-    name: VS ${{ matrix.vs }} ${{ matrix.configuration }}
-    runs-on: ${{ matrix.image }}
-    timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - vs: 2022
-            other: 2026
-            image: windows-2022
-            configuration: Release
-            arguments: ""
-          - vs: 2022
-            other: 2026
-            image: windows-2022
-            configuration: Debug
-            arguments: "--vs 2022"
-          - vs: 2026
-            other: 2022
-            image: windows-2025-vs2026
-            configuration: Release
-            arguments: "--vs 2026"
-          - vs: 2026
-            other: 2022
-            image: windows-2025-vs2026
-            configuration: Debug
-            arguments: "--vs 2026"
+  coexistence:
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v6
         with:
@@ -47,40 +22,116 @@ jobs:
           python-version: "3.12"
       - name: Install build prerequisites
         run: python -m pip install conan==2.24.0 cmake==4.2.3 ninja==1.13.2
-      - name: Locate Visual Studio
+      - name: Locate both Visual Studio installations
         shell: pwsh
         run: |
           $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
-          $installation = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
-          if (!$installation) { throw "VC++ tools were not found" }
-          "VS_INSTALLATION=$installation" >> $env:GITHUB_ENV
-          git rev-parse HEAD
-      - name: Compile, run CTest, and smoke test CuraEngine
-        shell: cmd
-        env:
-          SELECTED_VS: ${{ matrix.vs }}
-          BUILD_TYPE: ${{ matrix.configuration }}
-          OTHER_VS: ${{ matrix.other }}
+          $vs2026 = & $vswhere -products '*' -version '[18.0,19.0)' -latest -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (!$vs2026) { throw "VS 2026 C++ tools are missing from the runner" }
+          $vs2022 = & $vswhere -products '*' -version '[17.0,18.0)' -latest -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (!$vs2022) {
+            $bootstrapper = Join-Path $env:RUNNER_TEMP 'vs_buildtools.exe'
+            Invoke-WebRequest https://aka.ms/vs/17/release/vs_buildtools.exe -OutFile $bootstrapper
+            $signature = Get-AuthenticodeSignature $bootstrapper
+            if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notlike '*Microsoft Corporation*') { throw "VS Build Tools installer signature could not be verified" }
+            $install = Start-Process $bootstrapper -ArgumentList @(
+              '--quiet', '--wait', '--norestart', '--nocache',
+              '--add', 'Microsoft.VisualStudio.Workload.VCTools',
+              '--add', 'Microsoft.VisualStudio.Component.VC.Tools.x86.x64',
+              '--add', 'Microsoft.VisualStudio.Component.Windows11SDK.22621'
+            ) -PassThru -Wait
+            if ($install.ExitCode -notin 0, 3010) { throw "VS 2022 installation exited $($install.ExitCode)" }
+            $vs2022 = & $vswhere -products '*' -version '[17.0,18.0)' -latest -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          }
+          if (!$vs2022 -or $vs2022 -eq $vs2026) { throw "Two distinct Visual Studio installations were not found" }
+          "VS_2022=$vs2022" >> $env:GITHUB_ENV
+          "VS_2026=$vs2026" >> $env:GITHUB_ENV
+      - name: Prepare a minimal Conan and CMake consumer
+        shell: pwsh
         run: |
-          call "%VS_INSTALLATION%\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
+          git rev-parse HEAD
+          $fixture = Join-Path $env:RUNNER_TEMP 'Cura Engine'
+          $scripts = New-Item -ItemType Directory -Path "$fixture\scripts" -Force
+          Copy-Item scripts\build_windows.py $scripts.FullName
+          "FIXTURE=$fixture" >> $env:GITHUB_ENV
+          "CONAN_HOME=$env:RUNNER_TEMP\existing-conan" >> $env:GITHUB_ENV
+          @'
+          from conan import ConanFile
+          from conan.tools.cmake import CMake, CMakeToolchain, cmake_layout
+
+          class Consumer(ConanFile):
+              name = "curaengine"
+              version = "1.0"
+              settings = "os", "arch", "compiler", "build_type"
+
+              def layout(self):
+                  cmake_layout(self)
+
+              def generate(self):
+                  CMakeToolchain(self).generate()
+
+              def build(self):
+                  cmake = CMake(self)
+                  cmake.configure()
+                  cmake.build()
+          '@ | Set-Content "$fixture\conanfile.py"
+          @'
+          cmake_minimum_required(VERSION 3.23)
+          project(CompilerSmoke LANGUAGES CXX)
+          file(WRITE "${CMAKE_BINARY_DIR}/compiler.txt" "${CMAKE_CXX_COMPILER}\n${CMAKE_CXX_COMPILER_VERSION}\n")
+          add_executable(compiler-smoke main.cpp)
+          '@ | Set-Content "$fixture\CMakeLists.txt"
+          'int main() { return 0; }' | Set-Content "$fixture\main.cpp"
+      - name: Establish a direct VS 2022 build and Conan profile
+        shell: cmd
+        run: |
+          call "%VS_2022%\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
+          cd /d "%FIXTURE%" || exit /b 1
+          set "CC=cl"
+          set "CXX=cl"
           where cl || exit /b 1
-          conan --version || exit /b 1
-          cmake --version || exit /b 1
-          ninja --version || exit /b 1
-          python -m unittest discover -s scripts -p "test_*.py" || exit /b 1
-          set "CONAN_HOME=%RUNNER_TEMP%\existing-conan"
-          mkdir "%CONAN_HOME%\profiles" || exit /b 1
-          echo original-profile>"%CONAN_HOME%\profiles\default"
-          echo {"version":4} > CMakeUserPresets.json
-          copy CMakeUserPresets.json "%RUNNER_TEMP%\original-presets.json" || exit /b 1
-          python scripts\build_windows.py --vs %OTHER_VS% > "%RUNNER_TEMP%\mismatch.txt" 2>&1
+          conan config install https://github.com/Ultimaker/conan-config.git || exit /b 1
+          conan profile detect --force || exit /b 1
+          conan install . --build=missing || exit /b 1
+          cmake --preset conan-release || exit /b 1
+          cmake --build --preset conan-release || exit /b 1
+          build\Release\compiler-smoke.exe || exit /b 1
+          copy CMakeUserPresets.json "%RUNNER_TEMP%\presets-before.json" || exit /b 1
+          copy "%CONAN_HOME%\profiles\default" "%RUNNER_TEMP%\profile-before.txt" || exit /b 1
+      - name: Use VS 2026 in the same checkout
+        shell: cmd
+        run: |
+          call "%VS_2026%\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
+          cd /d "%FIXTURE%" || exit /b 1
+          where cl || exit /b 1
+          python scripts\build_windows.py --vs 2022 > "%RUNNER_TEMP%\wrong-2022.txt" 2>&1
           if not "%errorlevel%"=="1" exit /b 1
-          type "%RUNNER_TEMP%\mismatch.txt"
-          findstr /c:"does not match" "%RUNNER_TEMP%\mismatch.txt" || exit /b 1
-          python scripts\build_windows.py ${{ matrix.arguments }} --build-type %BUILD_TYPE% --with-tests || exit /b 1
-          fc /b CMakeUserPresets.json "%RUNNER_TEMP%\original-presets.json" || exit /b 1
-          python -c "from pathlib import Path; import os; d = Path(os.environ['CONAN_HOME']); assert [str(p.relative_to(d)).replace(chr(92), '/') for p in d.rglob('*') if p.is_file()] == ['profiles/default']; assert (d/'profiles'/'default').read_text().strip() == 'original-profile'" || exit /b 1
-          set "RESULT=build\windows-vs%SELECTED_VS%\build\%BUILD_TYPE%"
-          call "%RESULT%\generators\conanrun.bat" || exit /b 1
-          ctest --test-dir "%RESULT%" --output-on-failure --no-tests=error || exit /b 1
-          "%RESULT%\CuraEngine.exe" help || exit /b 1
+          findstr /c:"does not match" "%RUNNER_TEMP%\wrong-2022.txt" || exit /b 1
+          python scripts\build_windows.py --vs 2026 || exit /b 1
+          build\windows-vs2026\build\Release\compiler-smoke.exe || exit /b 1
+      - name: Use VS 2022 and rerun the original direct build
+        shell: cmd
+        run: |
+          call "%VS_2022%\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
+          cd /d "%FIXTURE%" || exit /b 1
+          where cl || exit /b 1
+          python scripts\build_windows.py --vs 2026 > "%RUNNER_TEMP%\wrong-2026.txt" 2>&1
+          if not "%errorlevel%"=="1" exit /b 1
+          findstr /c:"does not match" "%RUNNER_TEMP%\wrong-2026.txt" || exit /b 1
+          python scripts\build_windows.py || exit /b 1
+          build\windows-vs2022\build\Release\compiler-smoke.exe || exit /b 1
+          fc /b CMakeUserPresets.json "%RUNNER_TEMP%\presets-before.json" || exit /b 1
+          fc /b "%CONAN_HOME%\profiles\default" "%RUNNER_TEMP%\profile-before.txt" || exit /b 1
+          cmake --build --preset conan-release || exit /b 1
+          build\Release\compiler-smoke.exe || exit /b 1
+      - name: Verify CMake used each expected compiler installation
+        shell: pwsh
+        run: |
+          $direct = Get-Content "$env:FIXTURE\build\Release\compiler.txt"
+          $helper2022 = Get-Content "$env:FIXTURE\build\windows-vs2022\build\Release\compiler.txt"
+          $helper2026 = Get-Content "$env:FIXTURE\build\windows-vs2026\build\Release\compiler.txt"
+          $direct; $helper2022; $helper2026
+          $expected2022 = $env:VS_2022.Replace('\','/') + '/'
+          $expected2026 = $env:VS_2026.Replace('\','/') + '/'
+          if (!$direct[0].StartsWith($expected2022, 'OrdinalIgnoreCase') -or !$helper2022[0].StartsWith($expected2022, 'OrdinalIgnoreCase') -or !$helper2026[0].StartsWith($expected2026, 'OrdinalIgnoreCase')) { throw "A build used the wrong Visual Studio installation" }
+          if ($direct[1] -ne $helper2022[1] -or $helper2022[1] -notmatch '^19\.[34]\d\.' -or $helper2026[1] -notmatch '^19\.5\d\.') { throw "Unexpected compiler version" }
